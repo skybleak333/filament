@@ -1200,6 +1200,89 @@ describe('selectability and individual authorization', function (): void {
             ->and(Post::count())->toBe(3);
     });
 
+    it('reports the messages and counts of unauthorized records when chunking selected records', function (): void {
+        $posts = Post::factory()->count(5)->sequence(['title' => 'Keyed'], ['title' => 'Allowed'], ['title' => 'Keyed'], ['title' => 'Plain'], ['title' => 'Without message'])->create();
+        $failures = collect();
+
+        DeleteBulkAction::configureUsing(
+            static fn (DeleteBulkAction $action): DeleteBulkAction => $action
+                ->chunkSelectedRecords(2)
+                ->authorizeIndividualRecords(static fn (Post $record): bool | Response => match ($record->title) {
+                    'Keyed' => DenyResponse::make('policy', static fn (int $count, int $total): string => "Denied {$count} of {$total}"),
+                    'Plain' => Response::deny('Denied'),
+                    'Without message' => false,
+                    default => true,
+                })
+                ->before(static fn (LazyCollection $records) => $records->all())
+                ->using(static function (LazyCollection $records): void {
+                    if ($records->isEmpty()) {
+                        return;
+                    }
+
+                    $records->each->delete();
+                })
+                ->failureNotificationTitle(static function (array $authorizationFailureMessages, int $missingAuthorizationFailureMessageCount, int $successCount, int $totalCount) use ($failures): string {
+                    $failures->put('messages', $authorizationFailureMessages);
+                    $failures->put('missingMessageCount', $missingAuthorizationFailureMessageCount);
+
+                    return "Deleted {$successCount} of {$totalCount}";
+                }),
+            during: static fn () => livewire(PostsTable::class)
+                ->callTableBulkAction(DeleteBulkAction::class, $posts)
+                ->assertNotified('Deleted 1 of 5'),
+        );
+
+        expect($failures->all())->toBe(['messages' => ['Denied 2 of 5', 'Denied'], 'missingMessageCount' => 1])
+            ->and(Post::pluck('title')->all())->toBe(['Keyed', 'Keyed', 'Plain', 'Without message']);
+    });
+
+    it('keeps the reported failures when the records are injected after they have been processed', function (?int $chunkSize): void {
+        $posts = Post::factory()->count(4)->sequence(['title' => 'Unauthorized'], ['title' => 'Failed'], ['title' => 'Deleted'], ['title' => 'Deleted'])->create();
+
+        Post::deleting(static fn (Post $post): bool => $post->title !== 'Failed');
+
+        DeleteBulkAction::configureUsing(
+            static fn (DeleteBulkAction $action): DeleteBulkAction => $action
+                ->chunkSelectedRecords($chunkSize)
+                ->authorizeIndividualRecords(static fn (Post $record): bool => $record->title !== 'Unauthorized')
+                ->after(static fn (Collection | LazyCollection $records) => $records->all())
+                ->failureNotificationTitle(static fn (int $successCount, int $totalCount): string => "Deleted {$successCount} of {$totalCount}"),
+            during: static fn () => livewire(PostsTable::class)
+                ->callTableBulkAction(DeleteBulkAction::class, $posts)
+                ->assertNotified('Deleted 2 of 4'),
+        );
+
+        expect(Post::pluck('title')->all())->toBe(['Unauthorized', 'Failed']);
+    })->with(['eager' => null, 'chunked' => 2]);
+
+    it('reports unauthorized records when only `after()` uses the selected records', function (): void {
+        $posts = Post::factory()->count(3)->sequence(['title' => 'Unauthorized'], ['title' => 'Deleted'], ['title' => 'Deleted'])->create();
+
+        DeleteBulkAction::configureUsing(
+            static fn (DeleteBulkAction $action): DeleteBulkAction => $action
+                ->authorizeIndividualRecords(static fn (Post $record): bool => $record->title !== 'Unauthorized')
+                ->action(static fn () => null)
+                ->after(static fn (Collection $records) => $records->each->delete()),
+            during: static fn () => livewire(PostsTable::class)
+                ->callTableBulkAction(DeleteBulkAction::class, $posts)
+                ->assertNotified('Deleted 2 of 3'),
+        );
+
+        expect(Post::pluck('title')->all())->toBe(['Unauthorized']);
+    });
+
+    it('can report an unauthorized record when its `DenyResponse` has no message', function (): void {
+        $posts = Post::factory()->count(2)->sequence(['title' => 'Unauthorized'], ['title' => 'Deleted'])->create();
+
+        DeleteBulkAction::configureUsing(
+            static fn (DeleteBulkAction $action): DeleteBulkAction => $action
+                ->authorizeIndividualRecords(static fn (Post $record): bool | Response => ($record->title !== 'Unauthorized') ?: DenyResponse::make('policy', static fn () => null)),
+            during: static fn () => livewire(PostsTable::class)
+                ->callTableBulkAction(DeleteBulkAction::class, $posts)
+                ->assertNotified('Deleted 1 of 2'),
+        );
+    });
+
     it('returns `true` from `checksIfRecordIsSelectable()` when a selectability closure is set', function (): void {
         $table = livewire(SelectablePostsTable::class)->instance()->getTable();
 

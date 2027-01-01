@@ -738,9 +738,14 @@ class Action extends ViewComponent implements Arrayable
      */
     public function call(array $parameters = []): mixed
     {
+        $this->hasProcessedSelectedRecords = false;
+
         try {
             return $this->evaluate($this->getActionFunction(), $parameters);
         } finally {
+            // If the action did not use the records, they are counted when they are injected later.
+            $this->hasProcessedSelectedRecords = $this->totalSelectedRecordsCount > 0;
+
             if ($this->shouldDeselectRecordsAfterCompletion()) {
                 $this->getLivewire()->deselectAllTableRecords();
             }

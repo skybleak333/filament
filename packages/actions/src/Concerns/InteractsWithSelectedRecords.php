@@ -4,8 +4,10 @@ namespace Filament\Actions\Concerns;
 
 use Closure;
 use Filament\Support\Authorization\DenyResponse;
+use Illuminate\Auth\Access\Response;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\LazyCollection;
 use LogicException;
@@ -18,14 +20,21 @@ trait InteractsWithSelectedRecords
 
     protected int $successfulSelectedRecordsCount = 0;
 
+    protected bool $hasProcessedSelectedRecords = false;
+
     protected int $bulkAuthorizationFailureWithoutMessageCount = 0;
 
     protected int $bulkProcessingFailureWithoutMessageCount = 0;
 
     /**
-     * @var array<string>
+     * @var array<string, array{response: Response, count: int}>
      */
-    protected array $bulkAuthorizationFailureMessages = [];
+    protected array $bulkAuthorizationFailures = [];
+
+    /**
+     * @var array<string, bool>
+     */
+    protected array $unauthorizedSelectedRecordKeys = [];
 
     /**
      * @var array<string, array{message: string | Closure, count: int}>
@@ -57,6 +66,12 @@ trait InteractsWithSelectedRecords
 
         $records = $this->getLivewire()->getSelectedTableRecords($this->shouldFetchSelectedRecords(), $this->getSelectedRecordsChunkSize());
 
+        // The records can be injected again after the action has been called, for example into `after()`.
+        // Counting them again would discard the failures, and miss the records that were deleted.
+        if ($this->hasProcessedSelectedRecords) {
+            return $records;
+        }
+
         $this->totalSelectedRecordsCount = ($records instanceof LazyCollection)
             ? $this->getLivewire()->getSelectedTableRecordsQuery(shouldFetchSelectedRecords: false)->count()
             : $records->count();
@@ -80,60 +95,50 @@ trait InteractsWithSelectedRecords
             return $this->getSelectedRecords();
         }
 
-        $this->successfulSelectedRecordsCount = 0;
+        if (! $this->hasProcessedSelectedRecords) {
+            $this->bulkAuthorizationFailureWithoutMessageCount = 0;
+            $this->bulkAuthorizationFailures = [];
+            $this->unauthorizedSelectedRecordKeys = [];
+        }
 
-        $authorizationResponses = [];
-        $failureCountsByAuthorizationResponse = [];
-        $failureCountWithoutAuthorizationResponse = 0;
+        // Chunked records are not authorized until the collection is iterated.
+        return $this->getSelectedRecords()->filter(function (Model $record): bool {
+            $response = $this->getIndividualRecordAuthorizationResponse($record);
 
-        try {
-            return $this->getSelectedRecords()->filter(function ($record) use (&$authorizationResponses, &$failureCountsByAuthorizationResponse, &$failureCountWithoutAuthorizationResponse): bool {
-                $response = $this->getIndividualRecordAuthorizationResponse($record);
-
-                if ($response->allowed()) {
-                    return true;
-                }
-
-                if ($response instanceof DenyResponse) {
-                    $responseKey = $response->getKey();
-
-                    $authorizationResponses[$responseKey] ??= $response;
-                    $failureCountsByAuthorizationResponse[$responseKey] ??= 0;
-                    $failureCountsByAuthorizationResponse[$responseKey]++;
-                } elseif (filled($responseMessage = $response->message())) {
-                    $responseKey = array_search($responseMessage, $authorizationResponses, true);
-
-                    if ($responseKey === false) {
-                        $authorizationResponses[] = $responseMessage;
-                        $responseKey = array_key_last($authorizationResponses);
-                        $failureCountsByAuthorizationResponse[$responseKey] = 0;
-                    }
-
-                    $failureCountsByAuthorizationResponse[$responseKey]++;
-                } else {
-                    $failureCountWithoutAuthorizationResponse++;
-                }
-
-                $this->successfulSelectedRecordsCount--;
-
-                return false;
-            });
-        } finally {
-            $failureMessages = [];
-
-            if ($this->totalSelectedRecordsCount > $this->successfulSelectedRecordsCount) {
-                foreach ($authorizationResponses as $responseKey => $response) {
-                    if ($response instanceof DenyResponse) {
-                        $failureMessages[] = $response->message($failureCountsByAuthorizationResponse[$responseKey], $this->totalSelectedRecordsCount);
-                    } else {
-                        $failureMessages[] = $response;
-                    }
-                }
+            if ($response->allowed()) {
+                return true;
             }
 
-            $this->bulkAuthorizationFailureWithoutMessageCount = $failureCountWithoutAuthorizationResponse;
-            $this->bulkAuthorizationFailureMessages = $failureMessages;
+            $this->reportBulkAuthorizationFailure($record, $response);
+
+            return false;
+        });
+    }
+
+    protected function reportBulkAuthorizationFailure(Model $record, Response $response): void
+    {
+        $recordKey = $this->getLivewire()->getTableRecordKey($record);
+
+        // Chunked records are authorized each time that the collection is iterated.
+        if ($this->hasProcessedSelectedRecords || array_key_exists($recordKey, $this->unauthorizedSelectedRecordKeys)) {
+            return;
         }
+
+        $this->unauthorizedSelectedRecordKeys[$recordKey] = true;
+        $this->successfulSelectedRecordsCount--;
+
+        if (($response instanceof DenyResponse) && filled($responseKey = $response->getKey())) {
+            $failureKey = "key.{$responseKey}";
+        } elseif (filled($responseMessage = $response->message())) {
+            $failureKey = "message.{$responseMessage}";
+        } else {
+            $this->bulkAuthorizationFailureWithoutMessageCount++;
+
+            return;
+        }
+
+        $this->bulkAuthorizationFailures[$failureKey] ??= ['response' => $response, 'count' => 0];
+        $this->bulkAuthorizationFailures[$failureKey]['count']++;
     }
 
     public function reportBulkProcessingFailure(?string $key = null, string | Closure | null $message = null): void
@@ -168,6 +173,22 @@ trait InteractsWithSelectedRecords
         }
 
         $this->successfulSelectedRecordsCount = 0;
+    }
+
+    /**
+     * @return array<string>
+     */
+    public function getBulkAuthorizationFailureMessages(): array
+    {
+        return array_values(array_filter(
+            array_map(
+                fn (array $failure): ?string => ($failure['response'] instanceof DenyResponse)
+                    ? $failure['response']->message($failure['count'], $this->totalSelectedRecordsCount)
+                    : $failure['response']->message(),
+                $this->bulkAuthorizationFailures,
+            ),
+            filled(...),
+        ));
     }
 
     /**

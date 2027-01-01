@@ -58,12 +58,13 @@ trait CanNotify
      */
     protected function getFailureNotificationNamedInjections(): array
     {
+        $authorizationFailureMessages = $this->getBulkAuthorizationFailureMessages();
         $processingFailureMessages = $this->getBulkProcessingFailureMessages();
 
         return [
-            'authorizationFailureMessages' => $this->bulkAuthorizationFailureMessages,
+            'authorizationFailureMessages' => $authorizationFailureMessages,
             'failureCount' => $this->totalSelectedRecordsCount - $this->successfulSelectedRecordsCount,
-            'failureMessages' => [...$this->bulkAuthorizationFailureMessages, ...$processingFailureMessages],
+            'failureMessages' => [...$authorizationFailureMessages, ...$processingFailureMessages],
             'isAll' => ! $this->successfulSelectedRecordsCount,
             'missingAuthorizationFailureMessageCount' => $this->bulkAuthorizationFailureWithoutMessageCount,
             'missingProcessingFailureMessageCount' => $this->bulkProcessingFailureWithoutMessageCount,
@@ -268,7 +269,7 @@ trait CanNotify
         }
 
         $messages = [
-            ...$this->bulkAuthorizationFailureMessages,
+            ...$this->getBulkAuthorizationFailureMessages(),
             ...($this->bulkAuthorizationFailureWithoutMessageCount && filled($message = $this->evaluate(
                 $this->missingBulkAuthorizationFailureNotificationMessage,
                 [
